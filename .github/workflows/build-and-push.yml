@@ -4,24 +4,31 @@ on:
   release:
     types: [published]
 
+env:
+  IMAGE: ghcr.io/pbrunot/ghactions-mplabx-xc32-plib
+  # Reference project used to check the image before it is published:
+  # the commit and release whose firmware is known to work on hardware.
+  TEST_REPO: fablab-bergamo/UniSolder-5.2
+  TEST_REF: e77843107dde74bd641de8bdcf1c42a5c4214b70
+  TEST_RELEASE: test-nov-2026
+  TEST_PROJECT: software/front/US_Firmware.X
+  TEST_CONF: PIC32_with_bootloader
+
 jobs:
   push_to_registry:
-    name: Push Docker image to GitHub Packages
+    name: Build, test and push Docker image
     runs-on: ubuntu-latest
     permissions:
       packages: write
       contents: read
     steps:
       - name: release unused resources
-        run: | 
+        run: |
           sudo rm -rf /usr/local/lib/android # will release about 10 GB if you don't need Android
           sudo rm -rf /usr/share/dotnet # will release about 20GB if you don't need .NET
-      
+
       - name: Check out the repo
         uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
 
       - name: Login to GitHub Packages Docker Registry
         uses: docker/login-action@v3
@@ -30,13 +37,65 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v5
+      # Only master and releases replace the tag the action uses (latest).
+      # Any other branch publishes a test-<branch> tag.
+      - name: Choose tags
+        id: tags
+        run: |
+          if [ "${{ github.event_name }}" = "release" ] || [ "${{ github.ref_name }}" = "master" ]; then
+            echo "tags=latest ubuntu-24.04" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=test-$(echo "${{ github.ref_name }}" | tr -c 'A-Za-z0-9_.\n-' '-')" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Keep the Ubuntu 18.04 image reachable before latest is ever replaced.
+      - name: Preserve previous image as ubuntu-18.04
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:ubuntu-18.04" > /dev/null 2>&1; then
+            echo "ubuntu-18.04 tag already exists"
+          else
+            docker buildx imagetools create -t "$IMAGE:ubuntu-18.04" "$IMAGE:latest"
+          fi
+
+      - name: Build image
+        run: docker build --pull -t candidate .
+
+      - name: Check out reference project
+        uses: actions/checkout@v4
         with:
-          context: .
-          pull: true
-          push: true
-          cache-from: type=registry,ref=ghcr.io/pbrunot/ghactions-mplabx-xc32-plib:latest
-          cache-to: type=inline
-          tags: ghcr.io/pbrunot/ghactions-mplabx-xc32-plib:latest
- 
+          repository: ${{ env.TEST_REPO }}
+          ref: ${{ env.TEST_REF }}
+          path: reference
+
+      - name: Build reference project with the new image
+        run: |
+          docker run --rm -v "$PWD/reference:/github/workspace" -w /github/workspace \
+            candidate "$TEST_PROJECT" "$TEST_CONF"
+
+      - name: Compare with released firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          built="reference/$TEST_PROJECT/dist/$TEST_CONF/production"
+          gh release download "$TEST_RELEASE" -R "$TEST_REPO" -p "${TEST_CONF}*.zip" -D released
+          unzip -q released/*.zip -d released/x
+          new_hex=$(ls "$built"/*.hex)
+          old_hex=$(find released/x -name '*.hex')
+          grep -E 'Total (Program|Data) Memory used' "$built"/*.map
+          sha256sum "$new_hex" "$old_hex"
+          cmp "$new_hex" "$old_hex"
+
+      - name: Upload test build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reference-build
+          path: reference/${{ env.TEST_PROJECT }}/dist/${{ env.TEST_CONF }}/production
+          if-no-files-found: warn
+
+      - name: Push
+        run: |
+          for tag in ${{ steps.tags.outputs.tags }}; do
+            docker tag candidate "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
