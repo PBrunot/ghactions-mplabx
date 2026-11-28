@@ -2,7 +2,7 @@
 
 This action will build a MPLAB X project.
 
-It runs on Linux Ubuntu 18.04 and uses:
+It runs on Linux Ubuntu 24.04 and uses:
 
 - MPLAB 5.40
   - Removed Packs not targeting PIC32MX/MZ to reduce image size
